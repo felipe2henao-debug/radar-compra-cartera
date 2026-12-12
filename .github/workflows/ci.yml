@@ -1,0 +1,30 @@
+name: CI — Tests & Numeric Fidelity Evals
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test-and-eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[mcp,agents,dev]"
+
+      - name: Run unit, MCP, LangGraph and numeric fidelity evals
+        run: pytest --cov=src --cov-report=term-missing

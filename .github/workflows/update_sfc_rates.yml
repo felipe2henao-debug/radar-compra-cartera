@@ -1,0 +1,93 @@
+name: Update SFC Rates (DuckDB Weekly)
+
+on:
+  schedule:
+    # Sábados 13:00 UTC (8:00 AM hora Colombia), tras la publicación semanal de la SFC
+    - cron: "0 13 * * 6"
+  workflow_dispatch:
+    inputs:
+      full_refresh:
+        description: "Reprocesar todos los cortes disponibles en qzsc-9esp"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-sfc-rates
+  cancel-in-progress: false
+
+jobs:
+  update-duckdb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install project dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[mcp,agents,dev]"
+
+      - name: Run incremental SFC loader (qzsc-9esp -> DuckDB)
+        env:
+          SOCRATA_APP_TOKEN: ${{ secrets.SOCRATA_APP_TOKEN }}
+        run: |
+          if [ "${{ github.event.inputs.full_refresh }}" = "true" ]; then
+            python -m src.ingestion.sfc_loader --dataset recent --full-refresh
+          else
+            python -m src.ingestion.sfc_loader --dataset recent
+          fi
+
+      - name: Verify DuckDB integrity and file size (< 50 MB)
+        run: |
+          python - << 'EOF'
+          from pathlib import Path
+          import duckdb
+
+          db_path = Path("data/tasas_sfc.duckdb")
+          assert db_path.exists(), "No se generó data/tasas_sfc.duckdb"
+
+          size_mb = db_path.stat().st_size / (1024 * 1024)
+          print(f"Tamaño DuckDB: {size_mb:.2f} MB")
+          assert size_mb < 50.0, f"DuckDB excede el límite seguro de 50 MB ({size_mb:.2f} MB)"
+
+          con = duckdb.connect(str(db_path), read_only=True)
+          total_rows, min_cutoff, max_cutoff = con.execute(
+              "SELECT COUNT(*), MIN(fecha_corte), MAX(fecha_corte) FROM sfc_tasas_credito"
+          ).fetchone()
+          con.close()
+
+          print(f"Filas: {total_rows} | Rango cortes: {min_cutoff} -> {max_cutoff}")
+          assert total_rows > 0, "La tabla sfc_tasas_credito quedó vacía"
+          EOF
+
+      - name: Run full test suite and numeric fidelity evals
+        run: pytest
+
+      - name: Commit and push updated DuckDB if changed
+        run: |
+          if [ -z "$(git status --porcelain data/tasas_sfc.duckdb)" ]; then
+            echo "Sin nuevos cortes SFC en data/tasas_sfc.duckdb."
+            exit 0
+          fi
+
+          MAX_CUTOFF=$(python -c "import duckdb; c=duckdb.connect('data/tasas_sfc.duckdb', read_only=True); print(c.execute('SELECT MAX(fecha_corte) FROM sfc_tasas_credito').fetchone()[0])")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/tasas_sfc.duckdb
+          git commit -m "data(sfc): actualiza tasas oficiales hasta corte ${MAX_CUTOFF}"
+          git push

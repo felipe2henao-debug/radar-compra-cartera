@@ -49,6 +49,10 @@ REGLAS INQUEBRANTABLES DE FIDELIDAD NUMÉRICA:
    - Solicitar una contraoferta formal de tasa antes de ejecutar una compra de cartera, o en su
      defecto la certificación de saldo total para pago por subrogación / compra de cartera.
    - Mantener un tono firme, respetuoso y profesional.
+6. Si el diferencial (spread) es menor o igual a 0 pbs (la tasa actual ya es igual o mejor
+   que el referente SFC), NUNCA solicites subir ni igualar la tasa al referente de mercado;
+   en su lugar redacta una carta bajo Ley 1328 de 2009 solicitando el desglose y cancelación
+   de seguros voluntarios (como protección de pagos) y requisitos de endoso de póliza externa.
 """
 
 

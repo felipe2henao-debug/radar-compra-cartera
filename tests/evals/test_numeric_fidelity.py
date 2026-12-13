@@ -693,3 +693,27 @@ def test_live_gemini_negotiator_numeric_fidelity(evals_sfc_db: Path) -> None:
     assert output.negotiation.generation_mode == "llm_structured"
     report = audit_negotiator_numeric_fidelity(output)
     assert report.passed, f"Gemini alucinó o incumplió reglas: {report.violations}"
+
+def test_competitive_rate_generates_insurance_optimization_letter_and_passes_eval(
+    evals_sfc_db: Path,
+) -> None:
+    """Si la tasa actual ya es mejor que la SFC (spread < 0), la carta NO pide subir la tasa."""
+    output = run_radar_pipeline(
+        manual_input=ManualCreditInput(
+            credit_category="vivienda_no_vis_pesos",
+            balance_cop=92_052_974,
+            current_rate_pct=11.30,
+            remaining_months=225,
+            current_entity="Banco Davivienda",
+        ),
+        db_path=evals_sfc_db,
+        use_llm=False,
+    )
+    assert output.simulation.recommended_scenario == "A"
+    assert output.simulation.rate_spread_bps < 0
+    letter = output.negotiation.retention_letter.body_markdown
+    assert "endoso de póliza externa" in letter.lower()
+    assert "reducción / rediferenciación de tasa" not in letter.lower()
+
+    report = audit_negotiator_numeric_fidelity(output)
+    assert report.passed, f"Violaciones en carta Escenario A competitivo: {report.violations}"

@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: radar-compra-cartera-co
+    runtime: docker
+    plan: free
+    region: ohio
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: RADAR_DB_PATH
+        value: /app/data/tasas_sfc.duckdb
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: GOOGLE_API_KEY
+        sync: false

@@ -486,11 +486,46 @@ def _build_deterministic_negotiation_draft(
             f"{format_cop(cb.npv_savings_cop)}."
         )
 
-    subject = (
-        f"Solicitud de revisión de tasa / retención de cartera — Referencia SFC ({market.fecha_corte})"
-    )
+    if simulation.rate_spread_bps <= 0:
+        subject = (
+            f"Solicitud de optimización de seguros y endoso de pólizas — Referencia SFC ({market.fecha_corte})"
+        )
+        letter_body = f"""\
+[CIUDAD Y FECHA]
 
-    letter_body = f"""\
+Señores:
+{current_entity}
+Área de Atención al Consumidor Financiero / Gerencia de Cartera
+
+Asunto: {subject}
+
+Respetados señores,
+
+En mi calidad de titular de la obligación [NÚMERO DE OBLIGACIÓN] (saldo aproximado de capital de {format_cop(simulation.balance_cop)}, plazo restante de {simulation.remaining_months} meses y tasa vigente de {format_pct(a.rate_ea_pct)} E.A.), presento respetuosamente esta solicitud formal amparado en los principios de debida diligencia, transparencia e información cierta, suficiente y oportuna consagrados en la Ley 1328 de 2009 (Régimen de Protección al Consumidor Financiero).
+
+Tras revisar los reportes oficiales de tasas de colocación publicados por la Superintendencia Financiera de Colombia (SFC) con fecha de corte {market.fecha_corte} para el segmento de {market.descripcion_segmento} (donde entidades referentes como {target_entity} reportan promedios ponderados de {format_pct(b.rate_ea_pct)} E.A., es decir, {abs(simulation.rate_spread_bps):.0f} puntos básicos por encima de mi tasa actual), confirmo mi interés en mantener mi crédito en {current_entity} y optimizar los costos asociados a mi cuota mensual.
+
+Por lo anterior, solicito respetuosamente que en un plazo no mayor a diez (10) días hábiles me informen por escrito:
+
+1. El desglose completo de todos los cargos y seguros incluidos en mi cuota mensual, identificando expresamente cuáles son obligatorios y cuáles son voluntarios (como seguros de protección de pagos o asistencias), junto con el procedimiento inmediato para cancelar cualquier seguro voluntario no exigido contractualmente.
+2. Los requisitos y condiciones mínimas de cobertura para ejercer mi derecho de endoso de póliza externa de seguro de vida deudores (y de incendio y terremoto si aplica) expedida por una aseguradora vigilada por la SFC.
+3. Confirmación del canal y procedimiento para realizar abonos extraordinarios a capital (eligiendo reducir plazo o cuota) sin cobro de penalidad conforme a la Ley 1555 de 2012 (en lo aplicable).
+
+(Nota: Las tasas SFC aquí citadas corresponden a promedios ponderados históricos de referencia con corte {market.fecha_corte}).
+
+Agradezco su pronta gestión y respuesta al correo electrónico [TU CORREO ELECTRÓNICO].
+
+Atentamente,
+
+[TU NOMBRE COMPLETO]
+C.C. [TU CÉDULA]
+Teléfono: [TU TELÉFONO]
+"""
+    else:
+        subject = (
+            f"Solicitud de revisión de tasa / retención de cartera — Referencia SFC ({market.fecha_corte})"
+        )
+        letter_body = f"""\
 [CIUDAD Y FECHA]
 
 Señores:

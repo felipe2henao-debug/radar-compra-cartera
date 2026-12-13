@@ -5,6 +5,13 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 ![License: MIT](https://img.shields.io/badge/license-MIT-emerald.svg)
 
+[![Live Demo — Render](https://img.shields.io/badge/demo%20en%20vivo-radar--compra--cartera--co.onrender.com-10b981?style=for-the-badge)](https://radar-compra-cartera-co.onrender.com/)
+
+> **Pruébalo ahora sin instalar nada:** [https://radar-compra-cartera-co.onrender.com/](https://radar-compra-cartera-co.onrender.com/)
+> *(Alojado en plan gratuito; si estuvo inactivo, la primera carga puede tardar ~30 segundos en despertar).*
+
+![Tarjeta de Ahorro — Radar de Compra de Cartera Colombia](app/static/og-card.png)
+
 Proyecto **open-source** diseñado para el ciudadano en Colombia que permite comparar su crédito actual (*libre inversión, tarjeta de crédito, vivienda en pesos/UVR, libranza, vehículo o rotativo*) frente a las mejores tasas reales reportadas oficialmente ante la **Superintendencia Financiera de Colombia (SFC)**.
 
 En segundos entrega:

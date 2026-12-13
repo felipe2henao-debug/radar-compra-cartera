@@ -4,18 +4,21 @@ Principios de diseño:
 - Privacidad por diseño: el texto de extractos y archivos PDF se procesan estrictamente
   en memoria volátil (RAM) sin escritura a disco ni registro de contenido en logs.
 - Cero aritmética en el LLM: toda simulación se delega al grafo LangGraph -> MCP -> calculator.py.
-- Trazabilidad SFC: cada respuesta expone `fecha_corte` oficial y descargo regulatorio.
+- Protección en producción: rate limiting por IP en ventana deslizante y cabeceras de seguridad.
 """
 
 from __future__ import annotations
 
 import os
+import threading
+import time
+from collections import defaultdict, deque
 from pathlib import Path
 
 import duckdb
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -34,6 +37,84 @@ APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 MAX_PDF_BYTES = 5 * 1024 * 1024  # 5 MB en memoria
 
+
+# ---------------------------------------------------------------------------
+# Rate limiter en memoria volátil (ventana deslizante por IP, sin persistencia)
+# ---------------------------------------------------------------------------
+
+
+class SlidingWindowRateLimiter:
+    """Control de tráfico por IP en memoria RAM (compatible con reverse proxies como Render)."""
+
+    def __init__(self, max_requests: int = 20, window_seconds: int = 60) -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def check(self, client_key: str) -> tuple[bool, int]:
+        """Retorna `(permitido, retry_after_segundos)`."""
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            bucket = self._hits[client_key]
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_requests:
+                retry_after = max(1, int(self.window_seconds - (now - bucket[0])) + 1)
+                return False, retry_after
+            bucket.append(now)
+            return True, 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
+analyze_rate_limiter = SlidingWindowRateLimiter(
+    max_requests=int(os.getenv("RATE_LIMIT_ANALYZE_PER_MIN", "20")),
+    window_seconds=60,
+)
+rates_rate_limiter = SlidingWindowRateLimiter(
+    max_requests=int(os.getenv("RATE_LIMIT_RATES_PER_MIN", "60")),
+    window_seconds=60,
+)
+
+
+def _get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def enforce_analyze_rate_limit(request: Request) -> None:
+    allowed, retry_after = analyze_rate_limiter.check(_get_client_ip(request))
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "Has superado el límite temporal de simulaciones desde esta IP. "
+                f"Intenta nuevamente en {retry_after} segundos."
+            ),
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+def enforce_rates_rate_limit(request: Request) -> None:
+    allowed, retry_after = rates_rate_limiter.check(_get_client_ip(request))
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Demasiadas consultas de tasas. Intenta nuevamente en {retry_after} segundos.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+# ---------------------------------------------------------------------------
+# Aplicación FastAPI y cabeceras de seguridad
+# ---------------------------------------------------------------------------
+
 app = FastAPI(
     title="Radar de Compra de Cartera y Arbitraje de Tasas (Colombia)",
     description=(
@@ -43,8 +124,23 @@ app = FastAPI(
     version="0.1.0",
 )
 
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next) -> Response:  # type: ignore[no-untyped-def]
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
+
+
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+# ---------------------------------------------------------------------------
+# Contratos de entrada/salida HTTP
+# ---------------------------------------------------------------------------
 
 
 class HealthResponse(BaseModel):
@@ -70,6 +166,11 @@ class StatementAnalyzeRequest(BaseModel):
 
     raw_statement_text: str = Field(..., min_length=20, max_length=40_000)
     use_llm: bool = Field(default=True)
+
+
+# ---------------------------------------------------------------------------
+# Rutas Web y API
+# ---------------------------------------------------------------------------
 
 
 @app.get("/", include_in_schema=False)
@@ -114,7 +215,11 @@ def health_check() -> HealthResponse:
     )
 
 
-@app.get("/api/rates", response_model=BestMarketRatesResponse)
+@app.get(
+    "/api/rates",
+    response_model=BestMarketRatesResponse,
+    dependencies=[Depends(enforce_rates_rate_limit)],
+)
 def get_market_rates_endpoint(
     credit_category: str = Query(default="libre_inversion"),
     remaining_months: int | None = Query(default=None, ge=1, le=480),
@@ -137,7 +242,11 @@ def get_market_rates_endpoint(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@app.post("/api/analyze/manual", response_model=RadarPipelineOutput)
+@app.post(
+    "/api/analyze/manual",
+    response_model=RadarPipelineOutput,
+    dependencies=[Depends(enforce_analyze_rate_limit)],
+)
 def analyze_manual_credit(payload: ManualAnalyzeRequest) -> RadarPipelineOutput:
     """Ejecuta el grafo LangGraph de 4 nodos desde los datos ingresados en el formulario."""
     manual_data = ManualCreditInput.model_validate(payload.model_dump(exclude={"use_llm"}))
@@ -152,7 +261,11 @@ def analyze_manual_credit(payload: ManualAnalyzeRequest) -> RadarPipelineOutput:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@app.post("/api/analyze/statement", response_model=RadarPipelineOutput)
+@app.post(
+    "/api/analyze/statement",
+    response_model=RadarPipelineOutput,
+    dependencies=[Depends(enforce_analyze_rate_limit)],
+)
 def analyze_statement_text(payload: StatementAnalyzeRequest) -> RadarPipelineOutput:
     """Anonimiza PII en memoria volátil y ejecuta el grafo LangGraph sobre un extracto pegado."""
     try:
@@ -166,7 +279,11 @@ def analyze_statement_text(payload: StatementAnalyzeRequest) -> RadarPipelineOut
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@app.post("/api/analyze/pdf", response_model=RadarPipelineOutput)
+@app.post(
+    "/api/analyze/pdf",
+    response_model=RadarPipelineOutput,
+    dependencies=[Depends(enforce_analyze_rate_limit)],
+)
 async def analyze_statement_pdf(
     file: UploadFile = File(...),
     use_llm: bool = Form(default=True),

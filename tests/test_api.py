@@ -141,3 +141,43 @@ def test_api_analyze_pdf_rejects_non_pdf_extension(api_client: TestClient) -> No
         files={"file": ("extracto.txt", b"contenido de prueba", "text/plain")},
     )
     assert res.status_code == 400
+
+def test_frontend_includes_open_graph_and_security_headers(api_client: TestClient) -> None:
+    res = api_client.get("/")
+    assert res.status_code == 200
+    assert 'property="og:title"' in res.text
+    assert 'property="og:image"' in res.text
+    assert res.headers.get("x-content-type-options") == "nosniff"
+    assert res.headers.get("x-frame-options") == "DENY"
+
+    fav = api_client.get("/static/favicon.svg")
+    assert fav.status_code == 200
+
+
+def test_api_rate_limit_blocks_excessive_requests(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.main import analyze_rate_limiter
+
+    analyze_rate_limiter.reset()
+    monkeypatch.setattr(analyze_rate_limiter, "max_requests", 2)
+
+    payload = {
+        "credit_category": "libre_inversion",
+        "balance_cop": 20_000_000,
+        "current_rate_pct": 24.0,
+        "rate_input_basis": "EA",
+        "remaining_months": 36,
+        "use_llm": False,
+    }
+    headers = {"X-Forwarded-For": "203.0.113.77"}
+
+    try:
+        assert api_client.post("/api/analyze/manual", json=payload, headers=headers).status_code == 200
+        assert api_client.post("/api/analyze/manual", json=payload, headers=headers).status_code == 200
+        blocked = api_client.post("/api/analyze/manual", json=payload, headers=headers)
+        assert blocked.status_code == 429
+        assert "retry-after" in blocked.headers
+    finally:
+        analyze_rate_limiter.reset()

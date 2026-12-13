@@ -39,6 +39,34 @@
       }
     };
   </script>
+  <style>
+    @media print {
+      @page { margin: 12mm; }
+      body { background: #ffffff !important; color: #0f172a !important; }
+      header, #input-panel, .no-print { display: none !important; }
+      #results-panel { grid-column: 1 / -1 !important; width: 100% !important; }
+      .print-avoid-break { break-inside: avoid !important; page-break-inside: avoid !important; }
+      #scenarios-grid { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }
+      #results-container .bg-slate-900\/90,
+      #results-container .bg-slate-900\/80,
+      #results-container .bg-slate-950,
+      #results-container .bg-slate-950\/70,
+      #results-container .bg-slate-950\/80,
+      #results-container .bg-gradient-to-br {
+        background: #ffffff !important;
+        color: #0f172a !important;
+        border-color: #cbd5e1 !important;
+        box-shadow: none !important;
+      }
+      #results-container .text-white,
+      #results-container .text-slate-100,
+      #results-container .text-slate-200 { color: #0f172a !important; }
+      #results-container .text-slate-300,
+      #results-container .text-slate-400 { color: #475569 !important; }
+      #results-container .text-brand-500 { color: #047857 !important; }
+      #results-container .text-rose-400 { color: #be123c !important; }
+    }
+  </style>
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-screen antialiased selection:bg-brand-500 selection:text-white">
   <!-- Header -->
@@ -86,7 +114,7 @@
 
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
       <!-- COLUMNA IZQUIERDA: FORMULARIOS -->
-      <section class="lg:col-span-5 bg-slate-900/90 border border-slate-800 rounded-2xl p-6 shadow-xl">
+      <section id="input-panel" class="lg:col-span-5 bg-slate-900/90 border border-slate-800 rounded-2xl p-6 shadow-xl">
         <!-- Pestañas de entrada -->
         <div class="grid grid-cols-3 gap-1.5 p-1 bg-slate-950 rounded-xl border border-slate-800 mb-6" role="tablist">
           <button type="button" data-tab="manual" class="tab-btn px-3 py-2 text-xs sm:text-sm font-medium rounded-lg bg-brand-600 text-white transition">
@@ -127,7 +155,7 @@
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label for="balance_cop" class="block text-xs font-medium text-slate-300 mb-1.5">Saldo de capital actual (COP)</label>
-              <input id="balance_cop" name="balance_cop" type="number" step="10000" min="100000" value="30000000" required class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-brand-500" />
+              <input id="balance_cop" name="balance_cop" type="text" inputmode="numeric" data-cop-input="true" value="30.000.000" required class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-brand-500" />
             </div>
             <div>
               <label for="remaining_months" class="block text-xs font-medium text-slate-300 mb-1.5">Meses restantes</label>
@@ -152,7 +180,8 @@
 
           <div>
             <label for="current_entity" class="block text-xs font-medium text-slate-300 mb-1.5">Tu banco actual (opcional — para historial y carta)</label>
-            <input id="current_entity" name="current_entity" type="text" placeholder="Ej. Bancolombia, Davivienda, Banco de Bogotá..." class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-brand-500" />
+            <input id="current_entity" name="current_entity" type="text" list="sfc-entities-list" autocomplete="off" placeholder="Ej. Bancolombia, Banco Davivienda, Banco de Bogotá..." class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-brand-500" />
+            <datalist id="sfc-entities-list"></datalist>
           </div>
 
           <!-- Opciones avanzadas colapsables -->
@@ -164,7 +193,7 @@
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label for="transfer_costs_cop" class="block text-xs text-slate-400 mb-1">Costos traslado / avalúo (COP)</label>
-                  <input id="transfer_costs_cop" name="transfer_costs_cop" type="number" step="50000" min="0" value="0" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-white" />
+                  <input id="transfer_costs_cop" name="transfer_costs_cop" type="text" inputmode="numeric" data-cop-input="true" value="0" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-white" />
                 </div>
                 <div>
                   <label for="target_rate_ea_pct_override" class="block text-xs text-slate-400 mb-1">Tasa oferta propia (% E.A., opcional)</label>
@@ -174,11 +203,11 @@
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label for="monthly_insurance_current_cop" class="block text-xs text-slate-400 mb-1">Seguro vida actual / mes (COP)</label>
-                  <input id="monthly_insurance_current_cop" name="monthly_insurance_current_cop" type="number" step="1000" min="0" value="0" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-white" />
+                  <input id="monthly_insurance_current_cop" name="monthly_insurance_current_cop" type="text" inputmode="numeric" data-cop-input="true" value="0" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-white" />
                 </div>
                 <div>
                   <label for="monthly_insurance_target_cop" class="block text-xs text-slate-400 mb-1">Seguro vida nuevo / mes (COP)</label>
-                  <input id="monthly_insurance_target_cop" name="monthly_insurance_target_cop" type="number" step="1000" min="0" value="0" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-white" />
+                  <input id="monthly_insurance_target_cop" name="monthly_insurance_target_cop" type="text" inputmode="numeric" data-cop-input="true" value="0" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-white" />
                 </div>
               </div>
               <div class="flex items-center gap-2 pt-1">
@@ -235,15 +264,44 @@
       </section>
 
       <!-- COLUMNA DERECHA: RESULTADOS -->
-      <section class="lg:col-span-7 space-y-6">
+      <section id="results-panel" class="lg:col-span-7 space-y-6">
         <!-- Estado inicial antes de simular -->
-        <div id="empty-state" class="bg-slate-900/60 border border-dashed border-slate-800 rounded-2xl p-10 text-center">
-          <p class="text-sm font-medium text-slate-300">
-            Ingresa los datos de tu crédito o pega un extracto para ver tu diagnóstico exacto.
-          </p>
-          <p class="text-xs text-slate-500 mt-2">
-            100% determinista en Python (Decimal) · Sin alucinaciones numéricas · Datos oficiales SFC.
-          </p>
+        <div id="empty-state" class="bg-slate-900/70 border border-slate-800 rounded-2xl p-6 sm:p-8 space-y-6">
+          <div>
+            <span class="text-[11px] font-semibold uppercase tracking-wider text-brand-500">Qué vas a recibir en segundos</span>
+            <h3 class="text-lg font-bold text-white mt-1">Tu diagnóstico completo de compra de cartera</h3>
+            <p class="text-xs sm:text-sm text-slate-400 mt-1">
+              Ingresa tus datos a la izquierda, pega un extracto o sube tu PDF en memoria volátil.
+            </p>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+            <div class="rounded-xl bg-slate-950/80 border border-slate-800 p-4">
+              <div class="text-xs font-bold text-brand-500">1. Ahorro A vs. B vs. C</div>
+              <p class="text-xs text-slate-400 mt-1.5 leading-relaxed">
+                Compara mantener tu deuda vs. bajar cuota mensual vs. reducir meses, con VPN exacto y seguros.
+              </p>
+            </div>
+            <div class="rounded-xl bg-slate-950/80 border border-slate-800 p-4">
+              <div class="text-xs font-bold text-brand-500">2. Ranking oficial SFC</div>
+              <p class="text-xs text-slate-400 mt-1.5 leading-relaxed">
+                Top de entidades vigiladas con tasas reales ponderadas en pesos, sin mezclar UVR ni outliers.
+              </p>
+            </div>
+            <div class="rounded-xl bg-slate-950/80 border border-slate-800 p-4">
+              <div class="text-xs font-bold text-brand-500">3. Carta Ley 1328 + PNG</div>
+              <p class="text-xs text-slate-400 mt-1.5 leading-relaxed">
+                Carta formal lista para radicar en tu banco, checklist de letra pequeña y tarjeta descargable.
+              </p>
+            </div>
+          </div>
+          <div class="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80">
+            <span class="text-[11px] text-slate-500">
+              100% determinista en Python (Decimal) · Cero aritmética en el LLM · Sin almacenar datos.
+            </span>
+            <button type="button" id="btn-empty-demo" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white transition">
+              Probar ahora con ejemplo ($30M)
+            </button>
+          </div>
         </div>
 
         <!-- Contenedor de resultados -->
@@ -254,7 +312,7 @@
           </div>
 
           <!-- TARJETA VISUAL COMPARTIBLE -->
-          <div class="rounded-2xl overflow-hidden border border-brand-500/40 bg-gradient-to-br from-slate-900 via-slate-900 to-emerald-950/70 shadow-2xl">
+          <div class="print-avoid-break rounded-2xl overflow-hidden border border-brand-500/40 bg-gradient-to-br from-slate-900 via-slate-900 to-emerald-950/70 shadow-2xl">
             <div class="p-6 sm:p-7">
               <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
                 <span class="text-xs font-semibold uppercase tracking-wider text-brand-500">
@@ -287,7 +345,7 @@
 
               <div class="mt-5 pt-4 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
                 <p id="card-disclaimer" class="text-[11px] text-slate-400 max-w-md"></p>
-                <button type="button" id="btn-download-card" class="px-4 py-2 rounded-xl bg-white text-slate-950 hover:bg-slate-200 text-xs font-semibold transition">
+                <button type="button" id="btn-download-card" class="no-print px-4 py-2 rounded-xl bg-white text-slate-950 hover:bg-slate-200 text-xs font-semibold transition">
                   Descargar Tarjeta PNG
                 </button>
               </div>
@@ -295,7 +353,7 @@
           </div>
 
           <!-- DIAGNÓSTICO CIUDADANO -->
-          <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-6 space-y-3">
+          <div class="print-avoid-break bg-slate-900/90 border border-slate-800 rounded-2xl p-6 space-y-3">
             <div class="flex items-center justify-between gap-2">
               <h3 class="text-base font-bold text-white">Diagnóstico ciudadano</h3>
               <span id="generation-mode-badge" class="text-[11px] px-2.5 py-1 rounded-full bg-slate-800 text-slate-300"></span>
@@ -308,7 +366,7 @@
           <div class="grid grid-cols-1 md:grid-cols-3 gap-4" id="scenarios-grid"></div>
 
           <!-- TOP ENTIDADES SFC -->
-          <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-6">
+          <div class="print-avoid-break bg-slate-900/90 border border-slate-800 rounded-2xl p-6">
             <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
               <div>
                 <h3 class="text-base font-bold text-white">Mejores tasas reales reportadas (SFC)</h3>
@@ -332,23 +390,23 @@
           </div>
 
           <!-- CHECKLIST DE COSTOS OCULTOS -->
-          <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-6">
+          <div class="print-avoid-break bg-slate-900/90 border border-slate-800 rounded-2xl p-6">
             <h3 class="text-base font-bold text-white mb-4">Alertas de letra pequeña y costos ocultos</h3>
             <div id="checklist-container" class="space-y-3"></div>
           </div>
 
           <!-- CARTA LEY 1328 DE 2009 -->
-          <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-6">
+          <div class="print-avoid-break bg-slate-900/90 border border-slate-800 rounded-2xl p-6">
             <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
               <div>
                 <h3 class="text-base font-bold text-white">Carta formal de retención / mejora de tasa</h3>
                 <p class="text-xs text-slate-400">Enmarcada en la Ley 1328 de 2009 (Estatuto del Consumidor Financiero)</p>
               </div>
               <div class="flex items-center gap-2">
-                <button type="button" id="btn-copy-letter" class="px-3.5 py-2 rounded-xl bg-brand-600 hover:bg-brand-500 text-white text-xs font-semibold transition">
+                <button type="button" id="btn-copy-letter" class="no-print px-3.5 py-2 rounded-xl bg-brand-600 hover:bg-brand-500 text-white text-xs font-semibold transition">
                   Copiar carta
                 </button>
-                <button type="button" id="btn-download-letter" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition">
+                <button type="button" id="btn-download-letter" class="no-print px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition">
                   Descargar .txt
                 </button>
               </div>

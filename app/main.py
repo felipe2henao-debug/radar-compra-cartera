@@ -152,6 +152,11 @@ class HealthResponse(BaseModel):
     disclaimer: str = SFC_OFFICIAL_DISCLAIMER
 
 
+class EntitiesResponse(BaseModel):
+    entities: list[str]
+    total: int
+
+
 class ManualAnalyzeRequest(ManualCreditInput):
     """Payload JSON para simulación directa desde formulario manual."""
 
@@ -213,6 +218,32 @@ def health_check() -> HealthResponse:
         db_total_rows=total_rows,
         llm_configured=llm_ready,
     )
+
+
+@app.get(
+    "/api/entities",
+    response_model=EntitiesResponse,
+    dependencies=[Depends(enforce_rates_rate_limit)],
+)
+def list_sfc_entities() -> EntitiesResponse:
+    """Lista los nombres exactos de entidades vigiladas disponibles en DuckDB."""
+    db_path = resolve_db_path()
+    if not db_path.exists():
+        return EntitiesResponse(entities=[], total=0)
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT TRIM(nombre_entidad) AS nombre
+            FROM sfc_tasas_credito
+            WHERE nombre_entidad IS NOT NULL AND TRIM(nombre_entidad) <> ''
+            ORDER BY nombre ASC
+            """
+        ).fetchall()
+        names = [str(r[0]) for r in rows]
+    finally:
+        conn.close()
+    return EntitiesResponse(entities=names, total=len(names))
 
 
 @app.get(

@@ -789,7 +789,7 @@ def build_radar_graph(
         simulation = state["simulation"]
         target_entity = state["target_entity_reference"]
 
-        checklist = build_hidden_cost_checklist(credit, simulation)
+        checklist = build_hidden_cost_checklist(credit, simulation, target_entity=target_entity, market=market)
         facts_block = build_verified_facts_block(credit, market, simulation, target_entity)
 
         if resolved_llm is not None:

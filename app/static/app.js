@@ -2,6 +2,53 @@
 
 let latestResult = null;
 
+function formatThousandsCO(raw) {
+  const digits = String(raw ?? '').replace(/[^\d]/g, '');
+  if (!digits) return '';
+  return digits.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+}
+
+function parseCopInput(raw) {
+  const digits = String(raw ?? '').replace(/[^\d]/g, '');
+  return digits ? Number(digits) : 0;
+}
+
+function setupCopInputs() {
+  document.querySelectorAll('input[data-cop-input="true"]').forEach((input) => {
+    input.value = formatThousandsCO(input.value);
+    input.addEventListener('input', () => {
+      const prevLen = input.value.length;
+      const cursor = input.selectionStart ?? prevLen;
+      const rightOffset = prevLen - cursor;
+      const formatted = formatThousandsCO(input.value);
+      input.value = formatted;
+      const nextCursor = Math.max(0, formatted.length - rightOffset);
+      try {
+        input.setSelectionRange(nextCursor, nextCursor);
+      } catch {}
+    });
+    input.addEventListener('blur', () => {
+      if (!input.value.trim() && !input.required) {
+        input.value = '0';
+      }
+    });
+  });
+}
+
+async function loadEntities() {
+  const list = document.getElementById('sfc-entities-list');
+  if (!list) return;
+  try {
+    const res = await fetch('/api/entities');
+    if (!res.ok) return;
+    const data = await res.json();
+    const entities = data.entities || [];
+    list.innerHTML = entities.map((name) => `<option value="${escapeHtml(name)}"></option>`).join('');
+  } catch {
+    // Silencioso: el input sigue funcionando como texto libre si falla la red
+  }
+}
+
 function formatCOP(amount) {
   const rounded = Math.round(Number(amount || 0));
   const sign = rounded < 0 ? '-' : '';
@@ -179,7 +226,7 @@ function renderResults(data) {
 
       if (!sc.metrics.viable) {
         return `
-          <div class="rounded-2xl border ${borderClass} p-4 flex flex-col justify-between">
+          <div class="print-avoid-break rounded-2xl border ${borderClass} p-4 flex flex-col justify-between">
             <div>
               <h4 class="text-sm font-bold text-white">${escapeHtml(sc.title)}</h4>
               <p class="text-[11px] text-slate-400">${escapeHtml(sc.subtitle)}</p>
@@ -208,7 +255,7 @@ function renderResults(data) {
         : `<div class="mt-3 pt-3 border-t border-slate-800 text-[11px] text-slate-400">Línea base actual de comparación.</div>`;
 
       return `
-        <div class="rounded-2xl border ${borderClass} p-4 flex flex-col justify-between">
+        <div class="print-avoid-break rounded-2xl border ${borderClass} p-4 flex flex-col justify-between">
           <div>
             <div class="flex items-center justify-between gap-2">
               <h4 class="text-sm font-bold text-white">${escapeHtml(sc.title)}</h4>
@@ -272,7 +319,7 @@ function renderResults(data) {
   checklistEl.innerHTML = (data.negotiation.hidden_cost_checklist || [])
     .map(
       (a) => `
-      <div class="rounded-xl bg-slate-950/80 border border-slate-800 p-4">
+      <div class="print-avoid-break rounded-xl bg-slate-950/80 border border-slate-800 p-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h4 class="text-xs sm:text-sm font-semibold text-white">${escapeHtml(a.title)}</h4>
           <span class="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full border ${sevStyle[a.severity] || sevStyle.informativa}">
@@ -393,16 +440,26 @@ function downloadShareableCardPng() {
 // ---------------------------------------------------------------------------
 
 function setupActions() {
+  // Botón rápido desde el estado vacío
+  const emptyDemoBtn = document.getElementById('btn-empty-demo');
+  if (emptyDemoBtn) {
+    emptyDemoBtn.addEventListener('click', () => {
+      document.querySelector('.tab-btn[data-tab="manual"]')?.click();
+      document.getElementById('btn-load-demo')?.click();
+      document.getElementById('manual-form')?.requestSubmit();
+    });
+  }
+
   // Demo manual
   document.getElementById('btn-load-demo').addEventListener('click', () => {
     document.getElementById('credit_category').value = 'libre_inversion';
-    document.getElementById('balance_cop').value = '30000000';
+    document.getElementById('balance_cop').value = '30.000.000';
     document.getElementById('remaining_months').value = '48';
     document.getElementById('current_rate_pct').value = '25.5';
     document.getElementById('rate_input_basis').value = 'EA';
     document.getElementById('current_entity').value = 'Bancolombia';
-    document.getElementById('monthly_insurance_current_cop').value = '35000';
-    document.getElementById('monthly_insurance_target_cop').value = '35000';
+    document.getElementById('monthly_insurance_current_cop').value = '35.000';
+    document.getElementById('monthly_insurance_target_cop').value = '35.000';
   });
 
   // Demo extracto
@@ -428,14 +485,14 @@ function setupActions() {
       const overrideRaw = document.getElementById('target_rate_ea_pct_override').value.trim();
       const payload = {
         credit_category: document.getElementById('credit_category').value,
-        balance_cop: Number(document.getElementById('balance_cop').value),
+        balance_cop: parseCopInput(document.getElementById('balance_cop').value),
         current_rate_pct: Number(document.getElementById('current_rate_pct').value),
         rate_input_basis: document.getElementById('rate_input_basis').value,
         remaining_months: Number(document.getElementById('remaining_months').value),
         current_entity: document.getElementById('current_entity').value.trim() || null,
-        transfer_costs_cop: Number(document.getElementById('transfer_costs_cop').value || 0),
-        monthly_insurance_current_cop: Number(document.getElementById('monthly_insurance_current_cop').value || 0),
-        monthly_insurance_target_cop: Number(document.getElementById('monthly_insurance_target_cop').value || 0),
+        transfer_costs_cop: parseCopInput(document.getElementById('transfer_costs_cop').value),
+        monthly_insurance_current_cop: parseCopInput(document.getElementById('monthly_insurance_current_cop').value),
+        monthly_insurance_target_cop: parseCopInput(document.getElementById('monthly_insurance_target_cop').value),
         only_fixed_rate: document.getElementById('only_fixed_rate').checked,
         target_rate_ea_pct_override: overrideRaw ? Number(overrideRaw) : null,
         use_llm: true,
@@ -534,6 +591,8 @@ function setupActions() {
 
 document.addEventListener('DOMContentLoaded', () => {
   loadHealth();
+  loadEntities();
+  setupCopInputs();
   setupTabs();
   setupActions();
 });

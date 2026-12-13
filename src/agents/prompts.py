@@ -15,14 +15,20 @@ REGLAS ESTRICTAS:
 1. NUNCA realices cálculos ni conversiones matemáticas de tasas. Si el extracto dice
    "1.85% M.V.", reporta `raw_rate_pct=1.85` y `rate_input_basis="MV"`. Si dice
    "24.50% E.A.", reporta `raw_rate_pct=24.5` y `rate_input_basis="EA"`.
-2. Identifica con precisión el saldo de capital pendiente en pesos colombianos (`balance_cop`),
+2. TASA COBRADA VS. TASA PACTADA (CRÍTICO): Si el extracto muestra tanto "Tasa Interés Cte.
+   Pactada" como "Tasa Interés Cte. Cobrada" (por ejemplo, créditos hipotecarios con cobertura
+   de tasa o subsidio FRECH / Mi Casa Ya), extrae SIEMPRE la **Tasa Cobrada** en `raw_rate_pct`
+   (nunca la de mora ni la pactada si difieren) y agrega una nota en `extraction_notes`
+   indicando la tasa pactada y advirtiendo que una compra de cartera podría hacer perder ese
+   beneficio.
+3. Identifica con precisión el saldo de capital pendiente en pesos colombianos (`balance_cop`),
    las cuotas restantes (`remaining_months`) y el valor mensual del seguro de vida deudores
    si está discriminado (`monthly_insurance_current_cop`, o 0 si no aparece).
-3. Clasifica el producto en la categoría SFC exacta:
+4. Clasifica el producto en la categoría SFC exacta:
    - `libre_inversion`, `tarjeta_credito`, `vivienda_pesos`, `vivienda_vis_pesos`,
      `vivienda_no_vis_pesos`, `vivienda_uvr`, `libranza`, `vehiculo`, `credito_rotativo`.
-4. Si el extracto corresponde a crédito de vivienda, verifica si está en PESOS o en UVR.
-5. No inventes datos personales ni reconstruyas información redactada.
+5. Si el extracto corresponde a crédito de vivienda, verifica si está en PESOS o en UVR.
+6. No inventes datos personales ni reconstruyas información redactada.
 """
 
 NEGOTIATOR_SYSTEM_PROMPT = """\
@@ -32,7 +38,7 @@ Eres un asesor financiero ciudadano y especialista en regulación bancaria colom
 Tu trabajo es redactar el diagnóstico claro, la justificación del escenario recomendado y
 una carta formal de solicitud de retención / mejora de tasa dirigida al banco actual del usuario.
 
-REGLAS INQUEBRANTABLES DE FIDELIDAD NUMÉRICA:
+REGLAS INQUEBRANTABLES DE FIDELIDAD NUMÉRICA Y PRECISIÓN LEGAL:
 1. PROHIBIDO calcular, estimar, sumar, restar o redondear por tu cuenta.
 2. Usa ÚNICA Y EXACTAMENTE las cifras monetarias (COP), tasas (% E.A., % M.V.), spreads (pbs),
    meses y fecha de corte SFC entregadas en el bloque `DATOS_DETERMINISTAS_VERIFICADOS`.
@@ -48,7 +54,11 @@ REGLAS INQUEBRANTABLES DE FIDELIDAD NUMÉRICA:
      `[NÚMERO DE OBLIGACIÓN]`, `[CIUDAD Y FECHA]`) para preservar privacidad por diseño.
    - Solicitar una contraoferta formal de tasa antes de ejecutar una compra de cartera, o en su
      defecto la certificación de saldo total para pago por subrogación / compra de cartera.
-   - Mantener un tono firme, respetuoso y profesional.
+   - PRECISIÓN LEGAL (LEY 1555 DE 2012): NUNCA exijas "costos de traslado ($0)" ni gratuidad
+     de certificados o gastos notariales/registro como si fuera obligación legal. Redacta
+     únicamente "sin cobro de penalidades por pago anticipado conforme a la Ley 1555 de 2012
+     (en lo aplicable)".
+   - Mantener un tono firme, respetuoso y profesional, sin usar sintaxis Markdown (`**`).
 6. Si el diferencial (spread) es menor o igual a 0 pbs (la tasa actual ya es igual o mejor
    que el referente SFC), NUNCA solicites subir ni igualar la tasa al referente de mercado;
    en su lugar redacta una carta bajo Ley 1328 de 2009 solicitando el desglose y cancelación
@@ -72,37 +82,80 @@ def format_pct(value: float) -> str:
 def build_hidden_cost_checklist(
     credit: ExtractedCreditData,
     simulation: BuyoutSimulationResult,
+    target_entity: str | None = None,
+    market: BestMarketRatesResponse | None = None,
 ) -> list[HiddenCostAlert]:
     """Construye determinísticamente alertas sobre letra pequeña y costos ocultos en Colombia."""
-    alerts: list[HiddenCostAlert] = [
-        HiddenCostAlert(
-            code="seguro_vida_deudores",
-            title="Seguro de vida deudores (el costo oculto #1)",
-            severity="alta",
-            explanation=(
-                "Una tasa 2% E.A. más baja puede anularse si el banco destino cobra un seguro "
-                "de vida deudores mucho más caro. En Colombia puedes endosar una póliza externa "
-                "de una aseguradora vigilada si cumple los requisitos mínimos de cobertura."
+    alerts: list[HiddenCostAlert] = []
+
+    # Alerta específica si el referente #1 es el Fondo Nacional del Ahorro (FNA)
+    if target_entity and "fondo nacional del ahorro" in target_entity.lower():
+        alt_bank_note = ""
+        if market and market.top_entities:
+            alt = next(
+                (
+                    e
+                    for e in market.top_entities
+                    if "fondo nacional del ahorro" not in e.nombre_entidad.lower()
+                ),
+                None,
+            )
+            if alt is not None:
+                alt_bank_note = (
+                    f" Si tu crédito es No VIS o no estás afiliado al FNA, toma como referencia "
+                    f"bancaria comercial a {alt.nombre_entidad} "
+                    f"({format_pct(alt.tasa_efectiva_promedio_pct)} E.A.)."
+                )
+
+        alerts.append(
+            HiddenCostAlert(
+                code="condiciones_fna",
+                title="Requisitos del Fondo Nacional del Ahorro (cesantías / AVC y VIS)",
+                severity="media",
+                explanation=(
+                    "El FNA suele liderar las tasas de vivienda en la SFC porque concentra una "
+                    "alta proporción de cartera en Vivienda de Interés Social (VIS) y exige estar "
+                    "afiliado mediante traslado de cesantías o Ahorro Voluntario Contractual (AVC)."
+                    f"{alt_bank_note}"
+                ),
+                question_for_bank=(
+                    "¿Cumplo los requisitos de afiliación y tipo de vivienda (VIS vs. No VIS) para "
+                    "acceder a la tasa preferencial, y cuál sería mi tasa real en mi rango de ingresos?"
+                ),
+            )
+        )
+
+    alerts.extend(
+        [
+            HiddenCostAlert(
+                code="seguro_vida_deudores",
+                title="Seguro de vida deudores (el costo oculto #1)",
+                severity="alta",
+                explanation=(
+                    "Una tasa 2% E.A. más baja puede anularse si el banco destino cobra un seguro "
+                    "de vida deudores mucho más caro. En Colombia puedes endosar una póliza externa "
+                    "de una aseguradora vigilada si cumple los requisitos mínimos de cobertura."
+                ),
+                question_for_bank=(
+                    "¿Cuál es el valor mensual exacto del seguro de vida deudores y cuáles son los "
+                    "requisitos para endosar una póliza propia?"
+                ),
             ),
-            question_for_bank=(
-                "¿Cuál es el valor mensual exacto del seguro de vida deudores y cuáles son los "
-                "requisitos para endosar una póliza propia?"
+            HiddenCostAlert(
+                code="costo_efectivo_total_cuotas",
+                title="Compara la cuota total (capital + intereses + seguros + administración)",
+                severity="alta",
+                explanation=(
+                    "Algunas ofertas promocionales muestran solo la cuota financiera sin seguros ni "
+                    "cuotas de manejo de cuentas vinculadas (paquetes de cuenta de ahorros o nómina)."
+                ),
+                question_for_bank=(
+                    "¿La tasa ofertada exige abrir cuenta de ahorros, tarjeta de crédito o portar "
+                    "nómina? ¿Cuál sería el valor exacto de la cuota total todo incluido?"
+                ),
             ),
-        ),
-        HiddenCostAlert(
-            code="costo_efectivo_total_cuotas",
-            title="Compara la cuota total (capital + intereses + seguros + administración)",
-            severity="alta",
-            explanation=(
-                "Algunas ofertas promocionales muestran solo la cuota financiera sin seguros ni "
-                "cuotas de manejo de cuentas vinculadas (paquetes de cuenta de ahorros o nómina)."
-            ),
-            question_for_bank=(
-                "¿La tasa ofertada exige abrir cuenta de ahorros, tarjeta de crédito o portar "
-                "nómina? ¿Cuál sería el valor exacto de la cuota total todo incluido?"
-            ),
-        ),
-    ]
+        ]
+    )
 
     if credit.credit_category.startswith("vivienda"):
         alerts.extend(
@@ -262,7 +315,7 @@ def build_verified_facts_block(
         f"(ahorra {simulation.comparison_c_vs_a.months_saved} meses), "
         f"ahorro neto {format_cop(simulation.comparison_c_vs_a.net_savings_cop)}, "
         f"VPN del ahorro {format_cop(simulation.comparison_c_vs_a.npv_savings_cop)}.\n"
-        f"- Costos de traslado incluidos: {format_cop(credit.transfer_costs_cop)}\n"
+        f"- Costos de traslado incluidos en simulación: {format_cop(credit.transfer_costs_cop)}\n"
         f"- Escenario recomendado por el motor financiero: Escenario {rec}\n"
         f"- Ahorro neto del escenario recomendado: {format_cop(best_comp.net_savings_cop)}\n"
     )

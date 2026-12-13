@@ -315,3 +315,35 @@ class TestLangGraphFourNodePipeline:
             round(mv_decimal_to_ea_pct(0.019), 4), abs=1e-4
         )
         assert out.negotiation.generation_mode == "llm_structured"
+
+def test_fna_target_entity_adds_specific_housing_alert(agents_sfc_db: Path) -> None:
+    from src.agents.prompts import (
+        EXTRACTOR_SYSTEM_PROMPT,
+        NEGOTIATOR_SYSTEM_PROMPT,
+        build_hidden_cost_checklist,
+    )
+
+    out = run_radar_pipeline(
+        manual_input=ManualCreditInput(
+            credit_category="vivienda_no_vis_pesos",
+            balance_cop=150_000_000,
+            current_rate_pct=15.5,
+            remaining_months=180,
+        ),
+        db_path=agents_sfc_db,
+        use_llm=False,
+    )
+    alerts = build_hidden_cost_checklist(
+        out.extracted_credit,
+        out.simulation,
+        target_entity="Fondo Nacional del Ahorro",
+        market=out.market_rates,
+    )
+    fna_alert = next((a for a in alerts if a.code == "condiciones_fna"), None)
+    assert fna_alert is not None
+    assert "cesantías" in fna_alert.explanation.lower()
+    assert "Banco Davivienda" in fna_alert.explanation
+
+    # Reglas clave presentes en prompts de sistema
+    assert "Tasa Cobrada" in EXTRACTOR_SYSTEM_PROMPT
+    assert "costos de traslado ($0)" in NEGOTIATOR_SYSTEM_PROMPT

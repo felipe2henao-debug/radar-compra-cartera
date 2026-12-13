@@ -181,3 +181,19 @@ def test_api_rate_limit_blocks_excessive_requests(
         assert "retry-after" in blocked.headers
     finally:
         analyze_rate_limiter.reset()
+
+
+def test_api_entities_returns_sorted_sfc_names(api_client: TestClient) -> None:
+    res = api_client.get("/api/entities")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["entities"] == ["AV Villas", "Bancolombia"]
+    assert body["total"] == 2
+
+
+def test_frontend_includes_cop_formatter_datalist_and_print_css(api_client: TestClient) -> None:
+    res = api_client.get("/")
+    assert res.status_code == 200
+    assert 'data-cop-input="true"' in res.text
+    assert 'id="sfc-entities-list"' in res.text
+    assert "@media print" in res.text

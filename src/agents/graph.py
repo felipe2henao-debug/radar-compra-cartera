@@ -3,12 +3,6 @@
 Flujo estricto:
     START -> extractor_node -> market_analyst_node (MCP) -> financial_simulator_node
           -> negotiator_node -> END
-
-Garantías de ingeniería:
-- Cero aritmética en el LLM: toda conversión de tasas y simulación pasa por `calculator.py`.
-- Privacidad por diseño: el PII se redacta en memoria antes de cualquier invocación LLM.
-- Resiliencia: funciona con Gemini (`langchain-google-genai`) cuando existe `GOOGLE_API_KEY`
-  y cuenta con respaldo determinista completo para pruebas locales/CI sin API key.
 """
 
 from __future__ import annotations
@@ -59,10 +53,6 @@ from src.mcp_server.server import (
     mcp,
 )
 
-# ---------------------------------------------------------------------------
-# Helpers de ejecución async-safe para invocar FastMCP desde nodos síncronos
-# ---------------------------------------------------------------------------
-
 
 def _run_coro_sync(coro: Any) -> Any:
     """Ejecuta una corrutina aunque ya exista un event loop activo (p. ej. FastAPI)."""
@@ -111,11 +101,6 @@ async def _call_mcp_tool_async(
                 os.environ["RADAR_DB_PATH"] = previous_env
 
 
-# ---------------------------------------------------------------------------
-# Conversión determinista de tasas extraídas y extracción regex de respaldo
-# ---------------------------------------------------------------------------
-
-
 def _normalize_rate_to_ea_pct(rate_value: float, basis: str) -> float:
     """Convierte determinísticamente la tasa a E.A. (%) usando `src/finance/calculator.py`."""
     if basis == "EA":
@@ -128,7 +113,7 @@ def _normalize_rate_to_ea_pct(rate_value: float, basis: str) -> float:
 
 
 def _parse_colombian_number(raw: str) -> float:
-    """Convierte montos escritos en formato colombiano (`30.000.000,50` o `30,000,000`) a float."""
+    """Convierte montos escritos en formato colombiano (`30.000.000,50`) o anglosajón (`92,052,974.18`)."""
     cleaned = raw.strip().replace(" ", "")
     if "." in cleaned and "," in cleaned:
         if cleaned.rfind(",") > cleaned.rfind("."):
@@ -152,22 +137,214 @@ def _parse_colombian_number(raw: str) -> float:
     return float(cleaned)
 
 
-def _deterministic_extract_from_statement(redacted_text: str) -> RawStatementExtractionDraft:
-    """Extractor determinista por patrones para extractos cuando no hay LLM configurado."""
-    lowered = redacted_text.lower()
+def _normalize_ocr_glyphs(text: str) -> str:
+    """Normaliza caracteres Unicode que algunos PDFs bancarios usan (ej. Ε.Α griego -> E.A)."""
+    return (
+        text.replace("\u0395", "E")
+        .replace("\u0391", "A")
+        .replace("\u039d", "N")
+        .replace("\u0399", "I")
+        .replace("\u03a4", "T")
+        .replace("\xa0", " ")
+    )
 
-    # Categoría
+
+def _split_primary_statement_section(text: str) -> tuple[str, int]:
+    """Si un PDF agrupa múltiples extractos (p. ej. H.01 y H.02), aísla el primero."""
+    markers = list(
+        re.finditer(
+            r"(?:^|\n)\s*VIGILADO\s+SUPERINTENDENCIA\s+FINANCIERA\b|"
+            r"(?:^|\n)\s*H\.0[2-9]\b",
+            text,
+            re.IGNORECASE,
+        )
+    )
+    distinct_starts: list[int] = []
+    for m in markers:
+        pos = m.start()
+        if pos > 600 and (not distinct_starts or pos - distinct_starts[-1] > 300):
+            distinct_starts.append(pos)
+
+    if distinct_starts:
+        return text[: distinct_starts[0]], len(distinct_starts) + 1
+    return text, 1
+
+
+def _extract_balance_cop(section: str) -> float | None:
+    """Extrae el saldo actual soportando formatos en línea y tablas verticales (Davivienda)."""
+    inline_patterns = (
+        r"(?:saldo\s+(?:de\s+capital|total|actual|insoluto|pendiente)|capital\s+pendiente|"
+        r"deuda\s+total)\s*[:\|\-]?\s*(?:cop|\$)?\s*([\d.,]+)",
+        r"saldo\s+a\s*:[^\n\$]{0,30}\$\s*([\d.,]+)",
+    )
+    for pat in inline_patterns:
+        match = re.search(pat, section, re.IGNORECASE)
+        if match:
+            val = _parse_colombian_number(match.group(1))
+            if val > 0:
+                return val
+
+    block_match = re.search(
+        r"nuevo\s+saldo\s+de\s+su\s+cr[eé]dito(?P<block>.*?)(?:\bnotas\s*:|\Z)",
+        section,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if block_match:
+        block = block_match.group("block")
+        money_tokens = re.findall(
+            r"\$\s*([\d]{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)",
+            block,
+        )
+        parsed_values = [_parse_colombian_number(tok) for tok in money_tokens]
+        positive_values = [v for v in parsed_values if v > 0]
+        if positive_values:
+            return positive_values[-1]
+
+    fallback_match = re.search(
+        r"saldo\s+anterior\s*:[^\n\$]{0,40}\$\s*([\d.,]+)",
+        section,
+        re.IGNORECASE,
+    )
+    if fallback_match:
+        val = _parse_colombian_number(fallback_match.group(1))
+        if val > 0:
+            return val
+
+    return None
+
+
+def _extract_rate_and_basis(section: str) -> tuple[float, str, list[str]] | None:
+    """Extrae la tasa vigente (priorizando tasa cobrada sobre pactada) y su periodicidad."""
+    notes: list[str] = []
+
+    def _norm_basis(raw_basis: str | None) -> str:
+        if not raw_basis:
+            return "EA"
+        cleaned = re.sub(r"[^A-Z]", "", raw_basis.upper())
+        if cleaned in {"MV", "MENSUALVENCIDA", "MENSUALVENCIDO", "MESVENCIDO"}:
+            return "MV"
+        if cleaned in {"NAMV", "NOMINALANUALMESVENCIDO"}:
+            return "NAMV"
+        return "EA"
+
+    unit_pat = (
+        r"(e\.?\s*a\.?|efectiv[ao]\s+anual|m\.?\s*v\.?|mes\s+vencido|"
+        r"n\.?\s*a\.?\s*m\.?\s*v\.?)?"
+    )
+
+    cobrada = re.search(
+        r"tasa\s+inter[eé]s\s+cte\.?\s*cobrada(?:\s+periodo)?\s*[:\-]?\s*"
+        r"(\d{1,2}(?:[.,]\d{1,4})?)\s*%?\s*" + unit_pat,
+        section,
+        re.IGNORECASE,
+    )
+    pactada = re.search(
+        r"tasa\s+inter[eé]s\s+cte\.?\s*pactada\s*[:\-]?\s*"
+        r"(\d{1,2}(?:[.,]\d{1,4})?)\s*%?\s*" + unit_pat,
+        section,
+        re.IGNORECASE,
+    )
+
+    if cobrada:
+        val = float(cobrada.group(1).replace(",", "."))
+        basis = _norm_basis(cobrada.group(2))
+        if pactada:
+            pactada_val = float(pactada.group(1).replace(",", "."))
+            if abs(pactada_val - val) >= 0.5:
+                notes.append(
+                    f"Se detectó tasa cobrada ({val:.2f}% E.A.) distinta de la tasa pactada "
+                    f"({pactada_val:.2f}% E.A.), lo que sugiere una cobertura/subsidio de tasa "
+                    "activo. Verifica antes de hacer compra de cartera si perderías ese beneficio."
+                )
+        return val, basis, notes
+
+    if pactada:
+        val = float(pactada.group(1).replace(",", "."))
+        return val, _norm_basis(pactada.group(2)), notes
+
+    generic = re.search(
+        r"tasa(?:\s+de\s+inter[eé]s|\s+efectiva|\s+vigente|\s+actual|"
+        r"\s+inter[eé]s\s+cte\.?(?:\s+inicial)?(?:\s+cobrada)?)?\s*[:\-]?\s*"
+        r"(\d{1,2}(?:[.,]\d{1,4})?)\s*(?:%|\s+efectiv[ao]\s+anual)\s*" + unit_pat,
+        section,
+        re.IGNORECASE,
+    )
+    if generic:
+        snippet = generic.group(0).lower()
+        if "mora" not in snippet and "seguro" not in snippet:
+            val = float(generic.group(1).replace(",", "."))
+            basis_token = generic.group(2) or ("EA" if "efectiv" in snippet else None)
+            return val, _norm_basis(basis_token), notes
+
+    for m in re.finditer(
+        r"(\d{1,2}(?:[.,]\d{1,4})?)\s*(?:%\s*(e\.?\s*a\.?|m\.?\s*v\.?|n\.?\s*a\.?\s*m\.?\s*v\.?)|"
+        r"(efectiv[ao]\s+anual))",
+        section,
+        re.IGNORECASE,
+    ):
+        context_before = section[max(0, m.start() - 45) : m.start()].lower()
+        if "mora" in context_before:
+            continue
+        val = float(m.group(1).replace(",", "."))
+        basis = _norm_basis(m.group(2) or m.group(3))
+        return val, basis, notes
+
+    return None
+
+
+def _extract_remaining_months(section: str) -> tuple[int, bool]:
+    """Extrae cuotas/meses pendientes soportando etiquetas en línea y multilínea."""
+    patterns = (
+        r"(?:no\.?\s*cuotas\s+pdtes\.?\s*(?:pago\s+total)?)\s*[:\|\-]?\s*(\d{1,3})",
+        r"(?:plazo\s+restante|cuotas\s+(?:restantes|pendientes|por\s+pagar)|meses\s+restantes)"
+        r"\s*[:\|\-]?\s*(\d{1,3})",
+        r"(\d{1,3})\s*(?:cuotas|meses)\s+(?:restantes|pendientes)",
+    )
+    for pat in patterns:
+        match = re.search(pat, section, re.IGNORECASE)
+        if match:
+            months = int(match.group(1))
+            if 1 <= months <= 480:
+                return months, True
+    return 36, False
+
+
+def _extract_monthly_insurance(section: str) -> float:
+    """Extrae el valor mensual del seguro de vida deudores si figura en el periodo."""
+    match = re.search(
+        r"(?:seguro\s+de\s+vida(?:\s+(?:deudores|e\s+itp))?)\s*[:\|\-]?\s*(?:cop|\$)?\s*"
+        r"([\d]{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)",
+        section,
+        re.IGNORECASE,
+    )
+    if match:
+        val = _parse_colombian_number(match.group(1))
+        if val >= 1000:
+            return val
+    return 0.0
+
+
+def _deterministic_extract_from_statement(redacted_text: str) -> RawStatementExtractionDraft:
+    """Extractor determinista robusto para extractos colombianos cuando no hay LLM configurado."""
+    normalized = _normalize_ocr_glyphs(redacted_text)
+    section, obligations_detected = _split_primary_statement_section(normalized)
+    lowered = section.lower()
+
     category: CreditCategory = "libre_inversion"
     if "tarjeta de cr" in lowered or "cupo total" in lowered:
         category = "tarjeta_credito"
-    elif "uvr" in lowered and ("vivienda" in lowered or "hipotec" in lowered):
-        category = "vivienda_uvr"
-    elif "no vis" in lowered and ("vivienda" in lowered or "hipotec" in lowered):
-        category = "vivienda_no_vis_pesos"
-    elif "vis" in lowered and ("vivienda" in lowered or "hipotec" in lowered):
-        category = "vivienda_vis_pesos"
-    elif "vivienda" in lowered or "hipotec" in lowered or "leasing habitacional" in lowered:
-        category = "vivienda_pesos"
+    elif "hipotec" in lowered or "vivienda" in lowered or "leasing habitacional" in lowered:
+        if "cuota fija $" in lowered or "pesos" in lowered:
+            if "no vis" in lowered:
+                category = "vivienda_no_vis_pesos"
+            elif re.search(r"\bvis\b", lowered):
+                category = "vivienda_vis_pesos"
+            else:
+                category = "vivienda_pesos"
+        elif "uvr" in lowered:
+            category = "vivienda_uvr"
+        else:
+            category = "vivienda_pesos"
     elif "libranza" in lowered:
         category = "libranza"
     elif "vehículo" in lowered or "vehiculo" in lowered:
@@ -175,61 +352,24 @@ def _deterministic_extract_from_statement(redacted_text: str) -> RawStatementExt
     elif "rotativo" in lowered:
         category = "credito_rotativo"
 
-    # Saldo de capital
-    balance_match = re.search(
-        r"(?:saldo\s+(?:de\s+capital|total|actual|insoluto|pendiente)|capital\s+pendiente|"
-        r"deuda\s+total)\s*[:\-]?\s*(?:cop|\$)?\s*([\d.,]+)",
-        redacted_text,
-        re.IGNORECASE,
-    )
-    if not balance_match:
+    balance_cop = _extract_balance_cop(section)
+    if balance_cop is None:
         raise ValueError(
             "No se pudo identificar el saldo de capital en el extracto sin LLM. "
             "Ingresa los datos manualmente o configura GOOGLE_API_KEY."
         )
-    balance_cop = _parse_colombian_number(balance_match.group(1))
 
-    # Tasa y periodicidad (sin convertir)
-    rate_match = re.search(
-        r"(?:tasa(?:\s+de\s+inter[eé]s|\s+efectiva|\s+vigente|\s+actual)?)\s*[:\-]?\s*"
-        r"(\d{1,2}(?:[.,]\d{1,4})?)\s*%?\s*(e\.?\s*a\.?|m\.?\s*v\.?|n\.?\s*a\.?\s*m\.?\s*v\.?)?",
-        redacted_text,
-        re.IGNORECASE,
-    )
-    if not rate_match:
+    rate_info = _extract_rate_and_basis(section)
+    if rate_info is None:
         raise ValueError(
             "No se pudo identificar la tasa de interés en el extracto sin LLM. "
             "Ingresa los datos manualmente o configura GOOGLE_API_KEY."
         )
-    raw_rate_pct = float(rate_match.group(1).replace(",", "."))
-    basis_raw = (rate_match.group(2) or "EA").upper().replace(".", "").replace(" ", "")
-    if basis_raw == "MV":
-        basis: Any = "MV"
-    elif basis_raw == "NAMV":
-        basis = "NAMV"
-    else:
-        basis = "EA"
+    raw_rate_pct, basis, rate_notes = rate_info
 
-    # Plazo restante
-    term_match = re.search(
-        r"(?:plazo\s+restante|cuotas\s+(?:restantes|pendientes|por\s+pagar)|meses\s+restantes)"
-        r"\s*[:\-]?\s*(\d{1,3})",
-        redacted_text,
-        re.IGNORECASE,
-    )
-    if not term_match:
-        term_match = re.search(r"(\d{1,3})\s*(?:cuotas|meses)\s+(?:restantes|pendientes)", lowered)
-    remaining_months = int(term_match.group(1)) if term_match else 36
+    remaining_months, found_term = _extract_remaining_months(section)
+    insurance_cop = _extract_monthly_insurance(section)
 
-    # Seguro mensual opcional
-    ins_match = re.search(
-        r"(?:seguro\s+de\s+vida(?:\s+deudores)?)\s*[:\-]?\s*(?:cop|\$)?\s*([\d.,]+)",
-        redacted_text,
-        re.IGNORECASE,
-    )
-    insurance_cop = _parse_colombian_number(ins_match.group(1)) if ins_match else 0.0
-
-    # Entidad financiera conocida
     known_entities = (
         "Bancolombia",
         "Banco Davivienda",
@@ -255,28 +395,32 @@ def _deterministic_extract_from_statement(redacted_text: str) -> RawStatementExt
     detected_entity: str | None = None
     for ent in known_entities:
         if ent.lower() in lowered:
-            detected_entity = ent
+            detected_entity = "Banco Davivienda" if ent == "Davivienda" else ent
             break
 
-    notes = ["Extracción ejecutada por parser determinista sobre extracto redactado en memoria."]
-    if not term_match:
+    notes = [
+        "Extracción ejecutada por parser determinista sobre extracto redactado en memoria.",
+        *rate_notes,
+    ]
+    if obligations_detected > 1:
+        notes.append(
+            f"Se detectaron {obligations_detected} créditos dentro del mismo archivo; "
+            "se analizó automáticamente la primera obligación. Para evaluar las demás, "
+            "usa el formulario manual o pega solo la página del crédito adicional."
+        )
+    if not found_term:
         notes.append("No se detectó plazo restante explícito; se asumieron 36 meses por defecto.")
 
     return RawStatementExtractionDraft(
         credit_category=category,
         balance_cop=balance_cop,
         raw_rate_pct=raw_rate_pct,
-        rate_input_basis=basis,
+        rate_input_basis=basis,  # type: ignore[arg-type]
         remaining_months=remaining_months,
         current_entity=detected_entity,
         monthly_insurance_current_cop=insurance_cop,
         extraction_notes=notes,
     )
-
-
-# ---------------------------------------------------------------------------
-# Plantilla determinista de respaldo para negotiator_node (100% fiel a números)
-# ---------------------------------------------------------------------------
 
 
 def _build_deterministic_negotiation_draft(
@@ -286,7 +430,9 @@ def _build_deterministic_negotiation_draft(
     target_entity: str,
 ) -> NegotiatorNarrativeDraft:
     rec = simulation.recommended_scenario
-    current_entity = credit.current_entity or "[NOMBRE DE TU ENTIDAD ACTUAL]"
+    current_entity = (
+        credit.current_entity.strip() if credit.current_entity else "[NOMBRE DE TU ENTIDAD ACTUAL]"
+    )
     a = simulation.scenario_a
     b = simulation.scenario_b
     c = simulation.scenario_c
@@ -348,31 +494,31 @@ def _build_deterministic_negotiation_draft(
 [CIUDAD Y FECHA]
 
 Señores:
-**{current_entity}**
+{current_entity}
 Área de Retención / Gerencia de Cartera / Atención al Consumidor Financiero
 
-**Asunto:** {subject}
+Asunto: {subject}
 
 Respetados señores,
 
-En mi calidad de titular de la obligación **[NÚMERO DE OBLIGACIÓN]** (saldo aproximado de capital de **{format_cop(simulation.balance_cop)}**, plazo restante de **{simulation.remaining_months} meses** y tasa vigente de **{format_pct(a.rate_ea_pct)} E.A.**), presento respetuosamente esta solicitud formal de mejora de tasa de interés, amparado en los principios de debida diligencia, transparencia e información cierta, suficiente y oportuna consagrados en la **Ley 1328 de 2009** (Régimen de Protección al Consumidor Financiero).
+En mi calidad de titular de la obligación [NÚMERO DE OBLIGACIÓN] (saldo aproximado de capital de {format_cop(simulation.balance_cop)}, plazo restante de {simulation.remaining_months} meses y tasa vigente de {format_pct(a.rate_ea_pct)} E.A.), presento respetuosamente esta solicitud formal de mejora de tasa de interés, amparado en los principios de debida diligencia, transparencia e información cierta, suficiente y oportuna consagrados en la Ley 1328 de 2009 (Régimen de Protección al Consumidor Financiero).
 
-De acuerdo con los reportes oficiales de tasas de interés de colocación publicados por la **Superintendencia Financiera de Colombia (SFC)** con fecha de corte **{market.fecha_corte}**, para el segmento de **{market.descripcion_segmento}** existen entidades vigiladas como **{target_entity}** reportando tasas promedio ponderadas de referencia de **{format_pct(b.rate_ea_pct)} E.A.** (un diferencial de **{simulation.rate_spread_bps:.0f} puntos básicos** frente a mi tasa actual).
+De acuerdo con los reportes oficiales de tasas de interés de colocación publicados por la Superintendencia Financiera de Colombia (SFC) con fecha de corte {market.fecha_corte}, para el segmento de {market.descripcion_segmento} existen entidades vigiladas como {target_entity} reportando tasas promedio ponderadas de referencia de {format_pct(b.rate_ea_pct)} E.A. (un diferencial de {simulation.rate_spread_bps:.0f} puntos básicos frente a mi tasa actual).
 
-Antes de iniciar un trámite de compra de cartera con otra entidad vigilada, deseo manifestar mi interés en continuar siendo cliente de **{current_entity}** siempre que podamos acordar condiciones competitivas. Por lo anterior, solicito respetuosamente que en un plazo no mayor a diez (10) días hábiles me informen por escrito:
+Antes de iniciar un trámite de compra de cartera con otra entidad vigilada, deseo manifestar mi interés en continuar siendo cliente de {current_entity} siempre que podamos acordar condiciones competitivas. Por lo anterior, solicito respetuosamente que en un plazo no mayor a diez (10) días hábiles me informen por escrito:
 
-1. Si es viable realizar una **reducción / rediferenciación de tasa** de mi crédito actual hacia un nivel competitivo cercano a **{format_pct(b.rate_ea_pct)} E.A.**, detallando la nueva cuota mensual total (discriminando capital, intereses y seguro de vida deudores).
-2. En caso de no ser posible mejorar las condiciones actuales, remitirme la **certificación oficial de saldo total para pago por compra de cartera / subrogación**, indicando el procedimiento vigente y sin cobro de penalidades por pago anticipado conforme a la **Ley 1555 de 2012** (en lo aplicable).
+1. Si es viable realizar una reducción / rediferenciación de tasa de mi crédito actual hacia un nivel competitivo cercano a {format_pct(b.rate_ea_pct)} E.A., detallando la nueva cuota mensual total (discriminando capital, intereses y seguro de vida deudores).
+2. En caso de no ser posible mejorar las condiciones actuales, remitirme la certificación oficial de saldo total para pago por compra de cartera / subrogación, indicando el procedimiento vigente y sin cobro de penalidades por pago anticipado conforme a la Ley 1555 de 2012 (en lo aplicable).
 
-*(Nota: Las tasas SFC aquí citadas corresponden a promedios ponderados históricos de referencia y se utilizan como parámetro objetivo de mercado sujeto a evaluación de riesgo).*
+(Nota: Las tasas SFC aquí citadas corresponden a promedios ponderados históricos de referencia y se utilizan como parámetro objetivo de mercado sujeto a evaluación de riesgo).
 
-Agradezco su pronta gestión y respuesta al correo electrónico **[TU CORREO ELECTRÓNICO]**.
+Agradezco su pronta gestión y respuesta al correo electrónico [TU CORREO ELECTRÓNICO].
 
 Atentamente,
 
-**[TU NOMBRE COMPLETO]**
-C.C. **[TU CÉDULA]**
-Teléfono: **[TU TELÉFONO]**
+[TU NOMBRE COMPLETO]
+C.C. [TU CÉDULA]
+Teléfono: [TU TELÉFONO]
 """
 
     return NegotiatorNarrativeDraft(
@@ -381,11 +527,6 @@ Teléfono: **[TU TELÉFONO]**
         retention_letter_subject=subject,
         retention_letter_body_markdown=letter_body,
     )
-
-
-# ---------------------------------------------------------------------------
-# Factory opcional de LLM (Google Gemini vía langchain-google-genai)
-# ---------------------------------------------------------------------------
 
 
 def _build_default_llm() -> Any | None:
@@ -404,26 +545,13 @@ def _build_default_llm() -> Any | None:
     )
 
 
-# ---------------------------------------------------------------------------
-# Construcción del grafo LangGraph de 4 nodos
-# ---------------------------------------------------------------------------
-
-
 def build_radar_graph(
     llm: Any | None = None,
     use_llm: bool = True,
 ) -> Any:
-    """Construye y compila el grafo LangGraph de 4 nodos.
-
-    Nodos:
-        1. `extractor_node`: Redacción PII en RAM + extracción estructurada + conversión E.A. determinista.
-        2. `market_analyst_node`: Consumo real de herramientas del servidor MCP (`fastmcp.Client`).
-        3. `financial_simulator_node`: Ejecución del motor determinista (`calculator.py`).
-        4. `negotiator_node`: Diagnóstico ciudadano + alertas + tarjeta determinista + carta Ley 1328.
-    """
+    """Construye y compila el grafo LangGraph de 4 nodos."""
     resolved_llm = llm if llm is not None else (_build_default_llm() if use_llm else None)
 
-    # --- Nodo 1: extractor_node ---
     def extractor_node(state: RadarAgentState) -> dict[str, Any]:
         trace = [*state.get("node_trace", []), "extractor_node"]
 
@@ -516,7 +644,6 @@ def build_radar_graph(
             "node_trace": trace,
         }
 
-    # --- Nodo 2: market_analyst_node (consume servidor MCP) ---
     def market_analyst_node(state: RadarAgentState) -> dict[str, Any]:
         trace = [*state.get("node_trace", []), "market_analyst_node"]
         credit = state["extracted_credit"]
@@ -537,7 +664,6 @@ def build_radar_graph(
         )
         market_rates = BestMarketRatesResponse.model_validate(rates_payload)
 
-        # Fallback: si al excluir la entidad actual quedó vacío, consulta incluyendo todas
         if not market_rates.market_summary and credit.current_entity:
             rates_payload = _run_coro_sync(
                 _call_mcp_tool_async(
@@ -598,7 +724,6 @@ def build_radar_graph(
             "node_trace": trace,
         }
 
-    # --- Nodo 3: financial_simulator_node (motor 100% determinista) ---
     def financial_simulator_node(state: RadarAgentState) -> dict[str, Any]:
         trace = [*state.get("node_trace", []), "financial_simulator_node"]
         credit = state["extracted_credit"]
@@ -622,7 +747,6 @@ def build_radar_graph(
             "node_trace": trace,
         }
 
-    # --- Nodo 4: negotiator_node ---
     def negotiator_node(state: RadarAgentState) -> dict[str, Any]:
         trace = [*state.get("node_trace", []), "negotiator_node"]
         credit = state["extracted_credit"]
@@ -651,7 +775,6 @@ def build_radar_graph(
             )
             generation_mode = "deterministic_template"
 
-        # La tarjeta visual compartible SIEMPRE se construye 100% desde el motor determinista
         rec = simulation.recommended_scenario
         best_comp = (
             simulation.comparison_c_vs_a if rec == "C" else simulation.comparison_b_vs_a

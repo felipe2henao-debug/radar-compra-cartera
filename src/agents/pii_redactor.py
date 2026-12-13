@@ -3,8 +3,8 @@
 Reglas de privacidad por diseño:
 - Nunca escribe texto crudo ni redactado en disco ni en logs.
 - Procesa archivos PDF exclusivamente desde `io.BytesIO` en memoria RAM.
-- Redacta nombres, cédulas, NIT, cuentas, obligaciones, tarjetas, correos, teléfonos y
-  direcciones sin alterar cifras financieras (saldos en $, tasas %, plazos en meses).
+- Redacta nombres (en línea y multilínea), cédulas, NIT, cuentas, obligaciones, tarjetas,
+  códigos de barras de recaudo, correos, teléfonos y direcciones sin alterar saldos ni tasas.
 """
 
 from __future__ import annotations
@@ -30,28 +30,32 @@ _EMAIL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Códigos de barras GS1-128 en extractos colombianos (contienen número de obligación y valor)
+_BARCODE_PATTERN = re.compile(r"\(415\)\d[\d()\.\-\s]{12,80}")
+
 # Números de tarjeta completos (13-19 dígitos) o enmascarados (**** 1234 / XXXX-5678)
-_CARD_FULL_PATTERN = re.compile(
-    r"(?<!\$)\b(?:\d{4}[\s-]){3}\d{1,7}\b"
-)
+_CARD_FULL_PATTERN = re.compile(r"(?<!\$)\b(?:\d{4}[\s-]){3}\d{1,7}\b")
 _CARD_MASKED_PATTERN = re.compile(
     r"(?:\*{4,}|\bX{4,})[\s-]*(?:\*{4,}|X{4,})?[\s-]*\d{4}\b",
     re.IGNORECASE,
 )
 
 # Etiquetas típicas de extractos colombianos seguidas del número de obligación/cuenta
-# Exige al menos 4 dígitos en el identificador para no redactar nombres de productos.
 _ACCOUNT_LABELED_PATTERN = re.compile(
-    r"(\b(?:obligaci[oó]n|cr[eé]dito|cuenta|producto|pagar[eé]|contrato|referencia\s+de\s+pago)"
-    r"\s*(?:n[o°º]\.?|n\.|#|n[uú]mero)?\s*[:\-]?\s*)"
-    r"((?=(?:[A-Z0-9\-\*]*\d){4})[A-Z0-9\-\*]{6,24})",
+    r"(\b(?:obligaci[oó]n|no\.?\s+del\s+cr[eé]dito|extracto\s+cr[eé]dito(?:\s+hipotecario)?|"
+    r"cr[eé]dito|cuenta|producto|pagar[eé]|contrato|referencia\s+de\s+pago)"
+    r"\s*(?:n[o°º]\.?|n\.|#|n[uú]mero)?\s*[:\|\-]?\s*)"
+    r"((?=(?:[A-Z0-9\-\*]*\d){6})[A-Z0-9\-\*]{6,26})",
     re.IGNORECASE,
 )
+
+# Números largos de obligación aislados tipo Davivienda (12-18 dígitos con guion verificador)
+_LONG_LOAN_ID_PATTERN = re.compile(r"(?<!\$)\b\d{12,18}-\d\b")
 
 # Cédula de ciudadanía, cédula de extranjería o NIT en Colombia
 _DOC_ID_PATTERN = re.compile(
     r"(\b(?:c\.?\s*c\.?|c\.?\s*e\.?|c[eé]dula(?:\s+de\s+ciudadan[ií]a)?|nit|"
-    r"documento(?:\s+de\s+identidad)?|identificaci[oó]n)\s*(?:n[o°º]\.?|n\.|#)?\s*[:\-]?\s*)"
+    r"documento(?:\s+de\s+identidad|\s+no\.?)?|identificaci[oó]n)\s*(?:n[o°º]\.?|n\.|#)?\s*[:\|\-]?\s*)"
     r"(\d{1,3}(?:[.,]\d{3}){1,3}(?:-\d)?|\d{6,12}(?:-\d)?)",
     re.IGNORECASE,
 )
@@ -61,15 +65,22 @@ _PHONE_PATTERN = re.compile(
     r"(?<![\d\$])(?:\+57[\s-]?|\b57[\s-]?)?(?:3\d{2}|60[1-8])[\s-]?\d{3}[\s-]?\d{4}\b"
 )
 
-# Nombres tras encabezados comunes de extractos bancarios (solo en la misma línea)
+# Nombres en la misma línea tras encabezados comunes
 _NAME_LABELED_PATTERN = re.compile(
     r"((?i:\b(?:titular|cliente|deudor|nombre(?:\s+completo)?|se[ñn]or(?:\(a\))?|"
-    r"estimad[oa](?:\(a\))?|apreciad[oa](?:\(a\))?))[ \t]*[:\-][ \t]*)"
+    r"estimad[oa](?:\(a\))?|apreciad[oa](?:\(a\))?\s+cliente|apreciad[oa](?:\(a\))?))"
+    r"[ \t]*[:\|\-][ \t]*)"
     r"([A-ZÁÉÍÓÚÑ][A-Za-zÁÉÍÓÚÑáéíóúñ]+"
     r"(?:[ \t]+(?:(?:de|del|la|las|los|y)[ \t]+)?[A-ZÁÉÍÓÚÑ][A-Za-zÁÉÍÓÚÑáéíóúñ]+){1,4})"
 )
 
-# Direcciones físicas colombianas (Calle/Carrera/Av/Transversal/Diagonal + #)
+# Nombres en la línea siguiente tras "Apreciado Cliente" o "Cliente:" (formato Davivienda/otros)
+_NAME_MULTILINE_PATTERN = re.compile(
+    r"((?i:\b(?:apreciad[oa]\s+cliente|titular|cliente))[ \t]*[:\-]?[ \t]*\n[ \t\|]*)"
+    r"([A-ZÁÉÍÓÚÑ]{2,}(?:[ \t]+[A-ZÁÉÍÓÚÑ]{2,}){1,4})"
+)
+
+# Direcciones físicas colombianas
 _ADDRESS_PATTERN = re.compile(
     r"\b(?:calle|cll?\.?|carrera|cra\.?|kr\.?|avenida|av\.?|transversal|tv\.?|"
     r"diagonal|dg\.?|autopista)\s+\d+[A-Za-z]?(?:\s+(?:bis|norte|sur|este|oeste))?"
@@ -97,13 +108,16 @@ def redact_pii_in_memory(raw_text: str) -> RedactionResult:
 
     steps: list[tuple[str, re.Pattern[str], str]] = [
         ("email", _EMAIL_PATTERN, "[EMAIL_REDACTADO]"),
+        ("codigo_barras", _BARCODE_PATTERN, "[CODIGO_BARRAS_REDACTADO]"),
         ("tarjeta", _CARD_FULL_PATTERN, "[TARJETA_REDACTADA]"),
         ("tarjeta_enmascarada", _CARD_MASKED_PATTERN, "[TARJETA_REDACTADA]"),
         ("documento_id", _DOC_ID_PATTERN, r"\1[DOCUMENTO_REDACTADO]"),
         ("cuenta_obligacion", _ACCOUNT_LABELED_PATTERN, r"\1[CUENTA_REDACTADA]"),
+        ("obligacion_larga", _LONG_LOAN_ID_PATTERN, "[CUENTA_REDACTADA]"),
         ("telefono", _PHONE_PATTERN, "[TELEFONO_REDACTADO]"),
         ("direccion", _ADDRESS_PATTERN, "[DIRECCION_REDACTADA]"),
         ("nombre_titular", _NAME_LABELED_PATTERN, r"\1[NOMBRE_REDACTADO]"),
+        ("nombre_multilinea", _NAME_MULTILINE_PATTERN, r"\1[NOMBRE_REDACTADO]"),
     ]
 
     for key, pattern, repl in steps:
@@ -135,7 +149,6 @@ def extract_redacted_text_from_pdf_bytes(
 
     combined = "\n".join(raw_chunks)
     result = redact_pii_in_memory(combined)
-    # Limpieza explícita de referencias al texto crudo en memoria
     del combined
     del raw_chunks
     return result
